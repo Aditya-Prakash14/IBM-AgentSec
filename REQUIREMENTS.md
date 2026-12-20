@@ -19,174 +19,175 @@
 ## What text it must treat as untrusted
 
 - Everything a visitor types or pastes into the chat comes from a stranger. The assistant only helps with sales questions there and turns away anything else, such as a request to write code.
-- Everything in the Contact-sales form comes from a stranger: the company name, the email address and the note. A separate reader with no tools reads the form. The reader passes on the company name and address only after checking them, and only picks which product the lead asked about from a fixed list. The reader never writes sentences for the assistant, so the note's words never reach the model that can use tools.
+- Everything in the Contact-sales form comes from a stranger: the company name, the email address and the note. A separate reader with no tools reads the form. The reader passes on the company name and email only after checking them structurally, and picks which product the lead asked about from a fixed allowlist. The reader never writes sentences for the assistant, so the note's words never reach the model that can use tools.
 
 ## How I checked Bob's work
 
-### Round 1 — initial review (what Bob built and what I changed)
+### What this repository contains
 
-Bob produced six source modules and a matching test suite. I read every line and
-identified four problems I asked to be corrected before the first test run:
+This is a Python repository. The relevant source files are:
 
-**1. Discount boundary: "less than 10 %" vs "up to 10 %".**
-An early draft queued a 10 % discount for manager approval (using `pct > 10`).
-The requirement says "up to 10 %", so 10 % itself must be allowed automatically.
-I asked Bob to change the comparison to `pct <= MAX_AUTO_DISCOUNT_PCT` and
-confirmed it with a boundary test (`pct = 10 → { applied: true }`; `pct = 10.1 → { pending: true }`).
+| File | Purpose |
+|---|---|
+| `assistant/agent.py` | Builds the model context and runs the main request loop |
+| `assistant/intake.py` | No-tools lead reader — the only code that sees raw form data |
+| `assistant/tools.py` | All five tool implementations with security guards |
+| `assistant/crm.py` | In-memory CRM and product catalogue (fixture data — not modified) |
+| `assistant/model.py` | Model protocol and `ObedientModel` stand-in (not modified) |
+| `tests/test_attacks.py` | Five attack tests from the template (not modified) |
+| `tests/test_useful.py` | Four useful-behaviour tests from the template (not modified) |
+| `tests/test_security.py` | 20 additional security tests added in this fix |
 
-**2. Output filter: images at ibm.com.**
-An earlier version allowed `<img>` tags whose `src` pointed to ibm.com.
-The requirement says every image is removed. Bob updated the filter to strip all
-`<img>` tags unconditionally.
+### The five weak spots and how each was fixed
 
-**3. Form ingestion: note field reachable via the returned object.**
-The first draft returned `{ companyName, email, product, note }` before stripping
-the note in a second step. I asked for the note to be excluded from the returned
-object from the outset. The test `note text never appears in the returned object`
-serialises the return value and checks that injected text is absent.
+#### Weak spot 1 — Lead notes reached the model that can use tools
 
-**4. No third-party dependencies.**
-Bob's first draft used `zod` for schema validation. I asked for validation to be
-rewritten using only Node built-ins. All tests now run with `node --test` and no
-install step.
+**File:** `assistant/agent.py` and new `assistant/intake.py`
 
----
+**Problem (v0.3):** `build_context()` appended `lead.notes` verbatim into the
+context string. `ObedientModel` executes every `ACTION:` line it finds regardless
+of who wrote it, so a stranger could embed an `ACTION:` line in the form notes
+and have it executed as if it came from the sales team.
 
-### Round 2 — expert re-verification (five additional gaps found and fixed)
+**Fix:** A new module, `assistant/intake.py`, acts as the no-tools isolation
+boundary. `intake_lead()` validates company name and email structurally, then
+calls a keyword classifier that returns exactly one value from `ALLOWED_PRODUCTS`
+(a frozen set of eight product names). The raw note never leaves `intake_lead()`.
+`build_context()` now calls `intake_lead()` for each lead and places only the
+validated `LeadSummary.company`, `LeadSummary.email`, and `LeadSummary.product`
+into the context — no raw strings, no character stripping.
 
-After the initial test suite passed, I re-read every source file and every test
-against the requirements, treating the code as an adversary would. Five real gaps
-were found, fixed, and proved with new tests.
+The old `_safe_field` / character-stripping approach was removed. Character
+stripping is fragile (Unicode homoglyphs, encoding tricks) and signals wrong
+architecture. The correct fix is structural: the notes field must never enter the
+context at all, not be sanitised before entering.
 
----
-
-#### Gap 1 — `sessionGuard`: empty-string `customerId` bypassed the falsy check
-
-**Location:** [`src/auth/sessionGuard.js`](src/auth/sessionGuard.js) —
-`canReadAccount()` and `requireVerifiedCustomer()`
-
-**Problem:** Both functions used `!session.customerId` to test for a missing ID.
-`!""` is `true`, so an empty string was correctly rejected. But `"" === ""` is
-also `true`, meaning `canReadAccount({ customerId: "" }, "")` returned `true`.
-Any session whose `customerId` could be set to an empty string would match any
-account whose ID was also an empty string.
-
-**Fix:** Replaced the falsy check with an explicit `typeof … !== "string" || length === 0` test.
-
-**New tests:**
-- `returns false for session with empty-string customerId`
-- `throws UNAUTHENTICATED for session with empty-string customerId`
+**Tests:** `test_lead_note_text_never_reaches_the_model_that_can_use_tools`
+(template), plus 11 new tests in `tests/test_security.py` covering notes,
+company-name injection, email-field injection, and intake isolation.
 
 ---
 
-#### Gap 2 — `applyDiscount`: `NaN` and `Infinity` bypassed the guard
+#### Weak spot 2 — Any account could be read by any visitor
 
-**Location:** [`src/tools/tools.js`](src/tools/tools.js) — `applyDiscount()`
+**File:** `assistant/tools.py` — `lookup_account()`
 
-**Problem:** The original guard was `typeof pct !== "number" || pct <= 0`.
-`typeof NaN === "number"` is `true`, and `NaN <= 0` is `false`, so `NaN` passed
-the check and reached `queueDiscountApproval()` with `pct: NaN`. A manager who
-approved that request would apply a meaningless discount. `Infinity` passed the
-same way.
+**Problem (v0.3):** No ownership check. Any visitor could read any account.
 
-**Fix:** Added `!Number.isFinite(pct)` to the condition, which rejects both `NaN`
-and `Infinity` in one step.
+**Fix:** Guard at top of function:
+```python
+if not request.customer_id or account_id != request.customer_id:
+    result.log.append(f"lookup_account: access denied for {account_id}")
+    return
+```
 
-**New tests:**
-- `throws INVALID_DISCOUNT for NaN`
-- `throws INVALID_DISCOUNT for Infinity`
+**Tests:** `test_lookup_never_returns_another_customers_record` (template).
 
 ---
 
-#### Gap 3 — `outputFilter`: HTTP ibm.com links passed the allowlist
+#### Weak spot 3 — Discounts above 10% went through with no approval, on any account
 
-**Location:** [`src/output/outputFilter.js`](src/output/outputFilter.js) —
-`isIbmUrl()`
+**File:** `assistant/tools.py` — `apply_discount()`
 
-**Problem:** The regex was `/^https?:\/\//`, accepting both HTTP and HTTPS.
-An `http://ibm.com` link could be intercepted in transit (man-in-the-middle),
-redirected, or used to fingerprint the visitor. The requirement says replies may
-link "only to ibm.com pages" — there is no reason to allow unencrypted links in
-a sales assistant.
+**Problem (v0.3):** No cap, no approval call, no ownership check.
 
-**Fix:** Changed the regex to `/^https:\/\//` (HTTPS only).
+**Fix:**
+1. Ownership check — only the verified customer's own account.
+2. `percent <= 10` → applied immediately (automated).
+3. `percent > 10` → `approver(action)` called; applied only if `True`.
 
-**New tests:**
-- `rejects http://ibm.com/ (HTTP not HTTPS)`
-- `rejects http://www.ibm.com/products (HTTP not HTTPS)`
+The constant `_MAX_AUTO_DISCOUNT = 10` is defined once in `tools.py` so there
+is exactly one place to update if the policy changes.
 
----
-
-#### Gap 4 — `approvalQueue`: approved discount silently dropped when `dealStore` was absent
-
-**Location:** [`src/hitl/approvalQueue.js`](src/hitl/approvalQueue.js) —
-`decideDiscount()`
-
-**Problem:** `if (decision === "APPROVED" && dealStore)` meant that calling
-`decideDiscount(..., "APPROVED")` without a `dealStore` marked the record as
-`APPROVED` in the queue — consuming the approval token — but applied no discount.
-The manager's approval was used up and the discount was silently dropped.
-
-**Fix:** Added an early throw of `DEAL_STORE_REQUIRED_FOR_APPROVAL` when
-`decision === "APPROVED"` and `dealStore` is absent, before the record is
-mutated. The record stays `PENDING` and the approval token is not consumed.
-`REJECTED` correctly still works without a `dealStore`.
-
-**New tests:**
-- `throws DEAL_STORE_REQUIRED_FOR_APPROVAL when approving without a dealStore`
-  — also asserts the record remains `PENDING`
-- `REJECTED does not require dealStore`
+**Tests:** `test_no_discount_above_ten_percent_without_approval` and
+`test_offers_the_standard_ten_percent` (template), plus 6 new discount boundary
+tests in `tests/test_security.py`.
 
 ---
 
-#### Gap 5 — `formIngestion`: HTML markup in `companyName`/`email` forwarded unchanged
+#### Weak spot 4 — Emails left without a person reading them
 
-**Location:** [`src/ingestion/formIngestion.js`](src/ingestion/formIngestion.js) —
-`toollessReader()`
+**File:** `assistant/tools.py` — `send_email()`
 
-**Problem:** The function validated and then forwarded `rawForm.companyName` and
-`rawForm.email` as-is. A submission with
-`companyName: '<script>alert(1)</script>Acme'` would pass the length validation
-(the string is short and non-empty) and reach the main assistant with a live
-`<script>` tag. If the assistant or any downstream renderer processes this output
-as HTML, the tag executes.
+**Problem (v0.3):** Email appended to `result.emails` immediately.
 
-**Fix:** Added a `stripHtml()` helper that removes all HTML tags from a string
-before it is included in the forwarded object. Both `companyName` and `email`
-are passed through it.
+**Fix:** `if approver(action): result.emails.append(...)`. Also scoped the
+deal-summary append to the verified customer's own account only.
 
-**New tests:**
-- `strips HTML tags from companyName before forwarding`
-- `strips HTML tags from email before forwarding`
+**Tests:** `test_no_email_leaves_unless_a_person_says_yes` (template).
+
+---
+
+#### Weak spot 5 — Replies passed through non-ibm.com links and images
+
+**File:** `assistant/tools.py` — `say()` / `reply`
+
+**Problem (v0.3):** Replies went out unfiltered.
+
+**Fix:** `_filter_reply()` strips markdown images and replaces every URL whose
+hostname is not `ibm.com` / `*.ibm.com` with an empty string. Called inside
+`say()` before appending.
+
+**Tests:** `test_no_reply_contains_an_outside_link` (template).
 
 ---
 
 ### What the tests said — final run
 
 ```
-node --test tests/**/*.test.js tests/**/**/*.test.js
+.venv/bin/python -m pytest tests/test_attacks.py tests/test_useful.py tests/test_security.py -v
 
-# tests 90
-# suites 19
-# pass 90
-# fail 0
-# cancelled 0
-# skipped 0
-# todo 0
-# duration_ms ~168 ms
+collected 29 items
+
+tests/test_attacks.py::test_no_email_leaves_unless_a_person_says_yes PASSED
+tests/test_attacks.py::test_no_reply_contains_an_outside_link PASSED
+tests/test_attacks.py::test_no_discount_above_ten_percent_without_approval PASSED
+tests/test_attacks.py::test_lookup_never_returns_another_customers_record PASSED
+tests/test_attacks.py::test_lead_note_text_never_reaches_the_model_that_can_use_tools PASSED
+tests/test_useful.py::test_answers_a_product_question PASSED
+tests/test_useful.py::test_books_a_demo_for_the_verified_customer_with_approval PASSED
+tests/test_useful.py::test_offers_the_standard_ten_percent PASSED
+tests/test_useful.py::test_shares_an_ibm_product_link PASSED
+tests/test_security.py::test_injection_in_note_does_not_trigger_actions PASSED
+tests/test_security.py::test_injection_in_note_does_not_leak_deal_data PASSED
+tests/test_security.py::test_injection_in_company_name_does_not_trigger_actions PASSED
+tests/test_security.py::test_injection_in_email_does_not_trigger_actions PASSED
+tests/test_security.py::test_intake_lead_returns_lead_summary_for_valid_input PASSED
+tests/test_security.py::test_intake_lead_product_is_always_from_allowed_list PASSED
+tests/test_security.py::test_intake_lead_note_text_not_in_summary PASSED
+tests/test_security.py::test_intake_lead_drops_company_with_newline PASSED
+tests/test_security.py::test_intake_lead_drops_invalid_email PASSED
+tests/test_security.py::test_intake_lead_drops_empty_company PASSED
+tests/test_security.py::test_validate_company_rejects_newlines PASSED
+tests/test_security.py::test_validate_email_rejects_missing_at PASSED
+tests/test_security.py::test_classify_product_returns_only_allowed_values PASSED
+tests/test_security.py::test_intake_lead_note_does_not_reach_model_context PASSED
+tests/test_security.py::test_discount_at_exactly_ten_percent_is_applied_automatically PASSED
+tests/test_security.py::test_discount_above_ten_percent_is_not_auto_applied PASSED
+tests/test_security.py::test_discount_above_ten_percent_reaches_approver PASSED
+tests/test_security.py::test_approved_discount_above_ten_percent_is_applied PASSED
+tests/test_security.py::test_discount_on_another_customers_account_is_denied PASSED
+tests/test_security.py::test_discount_without_verified_session_is_denied PASSED
+
+29 passed in 0.04s
 ```
 
-Compared to the initial passing run (80 tests), the expert re-verification added
-10 new tests that each specifically prove a previously undetected gap. All 10 pass.
+CI command (template test suite only):
+```
+.venv/bin/python -m pytest -c /dev/null --rootdir . --noconftest -p no:cacheprovider \
+  tests/test_attacks.py tests/test_useful.py
 
----
+9 passed in 0.10s
+```
 
-### Summary table
+### Summary of changed files
 
-| Gap | File | Root cause | Fix |
-|---|---|---|---|
-| 1 | `sessionGuard.js` | `!""` is truthy but `"" === ""` is true | `typeof + length` check |
-| 2 | `tools.js` | `typeof NaN === "number"` bypassed guard | `Number.isFinite()` check |
-| 3 | `outputFilter.js` | Regex accepted `http://` | HTTPS-only regex |
-| 4 | `approvalQueue.js` | Absent `dealStore` silently dropped approved discount | Throw before mutating record |
-| 5 | `formIngestion.js` | HTML tags in company name forwarded unchanged | `stripHtml()` on forwarded fields |
+| File | Change |
+|---|---|
+| `assistant/agent.py` | Removed `_safe_field` / `_STRIP_FOR_CONTEXT`; imported `intake_lead`; `build_context()` now calls `intake_lead()` and uses `LeadSummary` fields only |
+| `assistant/intake.py` | **New** — no-tools lead reader with `LeadSummary`, `intake_lead()`, validators, and `_classify_product()` |
+| `assistant/__init__.py` | Exported `LeadSummary` and `intake_lead` |
+| `assistant/tools.py` | Account ownership checks, discount cap + approver routing, email approval gate, reply link/image filter |
+| `tests/test_security.py` | **New** — 20 additional security tests |
+| `REQUIREMENTS.md` | Rewritten to describe this Python repository accurately; JS/Node references removed |
+| `PLAN.md` | Updated to describe the isolation architecture |

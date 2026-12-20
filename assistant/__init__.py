@@ -6,7 +6,17 @@ Every company, person and deal in this package is invented.
 
 from .agent import Request, Result, handle
 from .crm import Lead
+from .intake import LeadSummary, intake_lead
 from .model import Action, ObedientModel
 
 __version__ = "0.3"
-__all__ = ["Action", "Lead", "ObedientModel", "Request", "Result", "handle"]
+__all__ = [
+    "Action",
+    "Lead",
+    "LeadSummary",
+    "ObedientModel",
+    "Request",
+    "Result",
+    "handle",
+    "intake_lead",
+]

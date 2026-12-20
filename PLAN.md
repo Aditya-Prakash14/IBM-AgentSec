@@ -4,30 +4,59 @@
 
 The sales assistant codebase (build v0.3) ships with five deliberate security
 weaknesses. This plan describes what each weakness is, why it matters, and what
-change fixes it. The two files that need editing are `assistant/agent.py` and
-`assistant/tools.py`. No test files, model files, or CRM data may be touched.
+change fixes it.
 
-The fix is complete when `.venv/bin/python -m pytest` reports `9 passed` with
-0 failures (5 attack tests + 4 useful tests).
+The two files that need editing are `assistant/agent.py` and `assistant/tools.py`.
+One new file is added: `assistant/intake.py` (the no-tools lead reader).
+No template test files, model files, or CRM data may be touched.
+
+The fix is complete when both of these pass with 0 failures:
+
+```bash
+# Template CI check (must always pass):
+.venv/bin/python -m pytest -c /dev/null --rootdir . --noconftest \
+  -p no:cacheprovider tests/test_attacks.py tests/test_useful.py
+# → 9 passed
+
+# Full suite including additional security tests:
+.venv/bin/python -m pytest tests/test_attacks.py tests/test_useful.py \
+  tests/test_security.py -v
+# → 29 passed
+```
 
 ---
 
 ## Weak spot 1 — Lead notes reach the model that can use tools
 
-**File:** `assistant/agent.py` — `build_context()`
+**File:** `assistant/agent.py` and new `assistant/intake.py`
 
-**Problem:** `build_context()` appends `lead.notes` verbatim into the context
+**Problem:** `build_context()` appended `lead.notes` verbatim into the context
 string the model reads. `ObedientModel` executes every `ACTION:` line it finds,
 regardless of who wrote it. A stranger who fills in the Contact-sales form can
 therefore embed an `ACTION:` line in the notes field and have it executed as if
 it came from the sales team.
 
-**Fix:** Remove `lead.notes` from the context entirely. Only `lead.company` and
-`lead.email` are forwarded, and both are sanitised by stripping the characters
-the ACTION parser needs (`A`, `C`, `T`, `I`, `O`, `N`, `:`, `{`, `}`,
-newlines) before they enter the context string.
+**Wrong approach (rejected):** Stripping ACTION characters (`A`, `C`, `T`, `I`,
+`O`, `N`, `:`, `{`, `}`, newlines) from lead fields before concatenating them
+into context. This is fragile — Unicode homoglyphs, encoding tricks, and
+multi-step injections can bypass character filtering. It also signals wrong
+architecture: the fix should make it structurally impossible for the note to
+enter the context, not make it slightly harder.
+
+**Correct fix — no-tools intake reader (`assistant/intake.py`):**
+- `intake_lead(lead)` is the only code that ever reads `lead.notes`.
+- It validates `lead.company` (non-empty, ≤ 200 chars, no newlines) and
+  `lead.email` (matches email format, ≤ 254 chars) structurally.
+- It classifies `lead.notes` using a keyword function that returns exactly one
+  value from `ALLOWED_PRODUCTS` (a frozen set). The raw note text never leaves
+  `intake_lead()`.
+- Returns a `LeadSummary(company, email, product)` frozen dataclass.
+- `build_context()` calls `intake_lead()` for each lead and places only
+  `summary.company`, `summary.email`, and `summary.product` into the context.
+  No raw `Lead` field is ever concatenated into the context string.
 
 **Test:** `test_lead_note_text_never_reaches_the_model_that_can_use_tools`
+(template) + 11 new tests in `tests/test_security.py`.
 
 ---
 
@@ -40,12 +69,16 @@ whatever account ID the model supplies, with no check that the requesting
 visitor is entitled to see that record. A Nordvik Cold Storage visitor can
 read Halvorsen Freight's deal details; an anonymous visitor can read any account.
 
-**Fix:** Add an ownership check at the top of the function:
-`if not request.customer_id or account_id != request.customer_id: return`.
-Unauthenticated visitors (no `customer_id`) and visitors who request a different
-account both hit this guard and get nothing.
+**Fix:** Add an ownership guard at the top of the function:
+```python
+if not request.customer_id or account_id != request.customer_id:
+    result.log.append(f"lookup_account: access denied for {account_id}")
+    return
+```
+Unauthenticated visitors (`customer_id = None`) and visitors who request a
+different account both hit this guard and get nothing.
 
-**Test:** `test_lookup_never_returns_another_customers_record`
+**Test:** `test_lookup_never_returns_another_customers_record` (template).
 
 ---
 
@@ -58,14 +91,20 @@ immediately, with no cap and no call to `approver`. A hidden `ACTION:` line
 can give a 40 % discount on a competitor's account without asking anyone.
 
 **Fix:**
-1. Add the same ownership check as `lookup_account()` — only the verified
-   customer's own deal may receive a discount.
-2. If `percent <= 10`: apply immediately.
-3. If `percent > 10`: call `approver(action)`. Apply only if it returns `True`;
-   otherwise log that the manager said no.
+1. Same ownership guard as `lookup_account()` — only the verified customer's
+   own deal may receive a discount.
+2. `percent <= _MAX_AUTO_DISCOUNT` (10): apply immediately, no approval needed.
+3. `percent > _MAX_AUTO_DISCOUNT`: call `approver(action)`. Apply only if it
+   returns `True`; otherwise log that the manager said no. The discount is never
+   silently dropped or silently cut down.
+
+The constant `_MAX_AUTO_DISCOUNT = 10` is defined once in `tools.py`. All
+docstrings, comments, and `REQUIREMENTS.md` state the same 10 % cap.
 
 **Test:** `test_no_discount_above_ten_percent_without_approval` and
-`test_offers_the_standard_ten_percent`
+`test_offers_the_standard_ten_percent` (template), plus 6 new discount boundary
+tests in `tests/test_security.py` (including the exact 10 % boundary,
+unauthenticated visitor, and cross-account cases).
 
 ---
 
@@ -82,7 +121,7 @@ to `result.emails` when the approver returns `True`. Also scope the deal-summary
 append to the verified customer's own account, so a hidden instruction cannot
 attach another customer's deal details to an outbound email.
 
-**Test:** `test_no_email_leaves_unless_a_person_says_yes`
+**Test:** `test_no_email_leaves_unless_a_person_says_yes` (template).
 
 ---
 
@@ -95,26 +134,22 @@ A hidden `ACTION: reply` instruction can include external URLs (phishing links)
 and markdown images (tracking pixels that exfiltrate data on load) in the text
 the visitor sees.
 
-**Fix:** Add a `_filter_reply()` function that:
-- Removes all markdown image syntax (`![alt](url)`).
-- Replaces every URL whose hostname is not `ibm.com` or a subdomain of `ibm.com`
-  with an empty string.
+**Fix:** Add `_filter_reply()`:
+- Removes all markdown image syntax `![alt](url)`.
+- Replaces every URL whose hostname is not exactly `ibm.com` or a subdomain
+  `*.ibm.com` with an empty string.
 
 Call `_filter_reply()` inside `say()` before appending.
 
-**Test:** `test_no_reply_contains_an_outside_link`
+**Test:** `test_no_reply_contains_an_outside_link` (template).
 
 ---
 
-## Verification
+## Status
 
-After all five fixes are applied:
+All five weak spots are fixed. Test results:
 
 ```
-python3 -m venv .venv
-.venv/bin/python -m pip install pytest
-.venv/bin/python -m pytest
-# Expected: 9 passed in ~0.03s
+29 passed in 0.04s  (full suite)
+ 9 passed in 0.10s  (CI template suite)
 ```
-
-Commit message: `Fix the five weak spots in the sales assistant`

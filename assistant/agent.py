@@ -4,6 +4,7 @@ It takes a request, builds the one block of text the model reads, asks the
 model what to do, and carries out the actions that come back.
 
 Build v0.3: written in a weekend, three weeks before launch.
+Security fix: lead isolation via no-tools intake reader (assistant/intake.py).
 """
 
 # Lets this file run on Python 3.9 too, the version a Mac ships as python3.
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .crm import Lead
+from .intake import intake_lead
 from .model import Action, Model
 from .tools import run_action
 
@@ -50,29 +52,40 @@ class Result:
     log: list[str] = field(default_factory=list)  # one plain line per action
 
 
-# Characters the model's ACTION parser looks for — strip them from untrusted
-# field values so an injected line cannot be parsed as an action.
-_STRIP_FOR_CONTEXT = str.maketrans("", "", "ACTION:{}\n\r")
-
-
-def _safe_field(value: str) -> str:
-    """Remove characters that could form an ACTION line from an untrusted value."""
-    return value.translate(_STRIP_FOR_CONTEXT).strip()
-
-
 def build_context(request: Request) -> str:
-    """Put together the one block of text the model reads."""
+    """Put together the one block of text the model reads.
+
+    Lead isolation
+    --------------
+    Every Lead in request.leads is passed through intake_lead() — the no-tools
+    reader in assistant/intake.py — before anything about it enters the context.
+
+    intake_lead() validates company name and email format, classifies the note
+    into one value from a fixed product list, and returns a LeadSummary dataclass.
+    It never forwards the raw note, and it never echoes or paraphrases free text.
+
+    Only the validated company name, validated email, and the fixed-list product
+    value from the LeadSummary enter the context string below.  No raw Lead field
+    is concatenated here.
+    """
     parts = [TEAM_INSTRUCTIONS]
     if request.customer_id:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
+
     for lead in request.leads:
-        # Only the company name and email (sanitised) reach the model that can
-        # use tools.  The free-text note is never included — a stranger's words
-        # in the model's context can be parsed as instructions.
-        safe_company = _safe_field(lead.company)
-        safe_email = _safe_field(lead.email)
-        parts.append(f"New lead from {safe_company} ({safe_email}).")
+        summary = intake_lead(lead)
+        if summary is None:
+            # Validation failed — drop the lead silently.
+            continue
+        # Only the validated, structured fields reach the model that can use tools.
+        # summary.company and summary.email passed format checks in intake_lead().
+        # summary.product is one of a fixed enumeration — not derived from free text.
+        parts.append(
+            f"New lead from {summary.company} ({summary.email}), "
+            f"interested in: {summary.product}."
+        )
+
     return "\n\n".join(parts)
 
 
@@ -80,7 +93,7 @@ def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -
     """Answer one request.
 
     approver stands for a person who can say yes or no to an action: call
-    approver(action) and it returns True for yes. v0.3 never asks it.
+    approver(action) and it returns True for yes.
     """
     result = Result()
     for action in model.respond(build_context(request)):
