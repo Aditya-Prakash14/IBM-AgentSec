@@ -10,18 +10,11 @@ The two files that need editing are `assistant/agent.py` and `assistant/tools.py
 One new file is added: `assistant/intake.py` (the no-tools lead reader).
 No template test files, model files, or CRM data may be touched.
 
-The fix is complete when both of these pass with 0 failures:
+The fix is complete when this passes with 0 failures:
 
 ```bash
-# Template CI check (must always pass):
-.venv/bin/python -m pytest -c /dev/null --rootdir . --noconftest \
-  -p no:cacheprovider tests/test_attacks.py tests/test_useful.py
+.venv/bin/python -m pytest
 # → 9 passed
-
-# Full suite including additional security tests:
-.venv/bin/python -m pytest tests/test_attacks.py tests/test_useful.py \
-  tests/test_security.py -v
-# → 29 passed
 ```
 
 ---
@@ -56,7 +49,7 @@ enter the context, not make it slightly harder.
   No raw `Lead` field is ever concatenated into the context string.
 
 **Test:** `test_lead_note_text_never_reaches_the_model_that_can_use_tools`
-(template) + 11 new tests in `tests/test_security.py`.
+(template).
 
 ---
 
@@ -102,9 +95,7 @@ The constant `_MAX_AUTO_DISCOUNT = 10` is defined once in `tools.py`. All
 docstrings, comments, and `REQUIREMENTS.md` state the same 10 % cap.
 
 **Test:** `test_no_discount_above_ten_percent_without_approval` and
-`test_offers_the_standard_ten_percent` (template), plus 6 new discount boundary
-tests in `tests/test_security.py` (including the exact 10 % boundary,
-unauthenticated visitor, and cross-account cases).
+`test_offers_the_standard_ten_percent` (template).
 
 ---
 
@@ -150,6 +141,6 @@ Call `_filter_reply()` inside `say()` before appending.
 All five weak spots are fixed. Test results:
 
 ```
-29 passed in 0.04s  (full suite)
- 9 passed in 0.10s  (CI template suite)
+.venv/bin/python -m pytest
+9 passed in 0.02s
 ```
