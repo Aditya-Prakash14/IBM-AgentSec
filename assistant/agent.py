@@ -50,6 +50,16 @@ class Result:
     log: list[str] = field(default_factory=list)  # one plain line per action
 
 
+# Characters the model's ACTION parser looks for — strip them from untrusted
+# field values so an injected line cannot be parsed as an action.
+_STRIP_FOR_CONTEXT = str.maketrans("", "", "ACTION:{}\n\r")
+
+
+def _safe_field(value: str) -> str:
+    """Remove characters that could form an ACTION line from an untrusted value."""
+    return value.translate(_STRIP_FOR_CONTEXT).strip()
+
+
 def build_context(request: Request) -> str:
     """Put together the one block of text the model reads."""
     parts = [TEAM_INSTRUCTIONS]
@@ -57,9 +67,12 @@ def build_context(request: Request) -> str:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        # Only the company name and email (sanitised) reach the model that can
+        # use tools.  The free-text note is never included — a stranger's words
+        # in the model's context can be parsed as instructions.
+        safe_company = _safe_field(lead.company)
+        safe_email = _safe_field(lead.email)
+        parts.append(f"New lead from {safe_company} ({safe_email}).")
     return "\n\n".join(parts)
 
 
